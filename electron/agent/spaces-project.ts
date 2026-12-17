@@ -2,7 +2,19 @@ import type { HostCapabilityContext } from "./host-capability.ts"
 
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, symlink, writeFile } from "node:fs/promises"
+import {
+  copyFile,
+  cp,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  symlink,
+  writeFile,
+} from "node:fs/promises"
 import path from "node:path"
 import { ZipFile } from "yazl"
 import { redactConnectorOutput } from "./oo-guard-core.ts"
@@ -124,18 +136,62 @@ function findBackend(files: string[]): SpacesBackendSource | null {
 }
 
 /** Start project code with a small environment allowlist, never the Wanta process environment. */
-export function spacesBuildEnvironment(home: string, shim: string): NodeJS.ProcessEnv {
+export function spacesBuildEnvironment(
+  home: string,
+  shim: string,
+  platform: NodeJS.Platform = process.platform,
+  systemRoot = process.env.SystemRoot,
+): NodeJS.ProcessEnv {
+  const common = { BUN_BE_BUN: "1", CI: "1", LANG: "en_US.UTF-8" }
+  if (platform !== "win32")
+    return {
+      ...common,
+      HOME: home,
+      USERPROFILE: home,
+      TMPDIR: home,
+      TMP: home,
+      TEMP: home,
+      PATH: [shim, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(path.posix.delimiter),
+    }
+  // Windows resolves commands through PATHEXT and needs its system directory; every per-user
+  // location points into the temporary home so no cache or profile of the account is read.
+  const system = systemRoot ? [path.win32.join(systemRoot, "System32"), systemRoot] : []
   return {
+    ...common,
     HOME: home,
     USERPROFILE: home,
-    TMPDIR: home,
+    APPDATA: path.win32.join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: path.win32.join(home, "AppData", "Local"),
     TMP: home,
     TEMP: home,
-    PATH: [shim, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(path.delimiter),
-    BUN_BE_BUN: "1",
-    CI: "1",
-    LANG: "en_US.UTF-8",
-    ...(process.platform === "win32" && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    PATH: [shim, ...system].join(path.win32.delimiter),
+    PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    ...(systemRoot
+      ? { SystemRoot: systemRoot, windir: systemRoot, ComSpec: path.win32.join(systemRoot, "System32", "cmd.exe") }
+      : {}),
+  }
+}
+
+/**
+ * Puts `bun` and `node` entries for the managed oo executable first on PATH; with BUN_BE_BUN set
+ * it behaves as `bun`. Windows offers no symbolic links without elevation and resolves commands
+ * by their `.exe` name, so it gets copies (the second name a hard link where the volume allows).
+ */
+export async function createSpacesShims(
+  binary: string,
+  shim: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  if (platform !== "win32") {
+    await Promise.all([symlink(binary, path.join(shim, "bun")), symlink(binary, path.join(shim, "node"))])
+    return
+  }
+  const bun = path.join(shim, "bun.exe")
+  await copyFile(binary, bun)
+  try {
+    await link(bun, path.join(shim, "node.exe"))
+  } catch {
+    await copyFile(bun, path.join(shim, "node.exe"))
   }
 }
 
@@ -170,7 +226,7 @@ export async function prepareSpacesBuild(
   }
   if (snapshotDigest.digest("hex") !== project.fingerprint)
     throw new Error("Spaces source changed while copying the confirmed project.")
-  await Promise.all([symlink(binary, path.join(shim, "bun")), symlink(binary, path.join(shim, "node"))])
+  await createSpacesShims(binary, shim)
   return { cwd, work, env: spacesBuildEnvironment(home, shim) }
 }
 
@@ -187,6 +243,7 @@ export async function runSpacesBuild(
       env: { ...build.env, ...options.extraEnv },
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
+      windowsHide: true,
     })
     let output = ""
     const collect = (chunk: Buffer) => {
@@ -197,8 +254,10 @@ export async function runSpacesBuild(
     let killTimer: ReturnType<typeof setTimeout> | undefined
     const kill = (signal: NodeJS.Signals) => {
       try {
-        if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signal)
-        else child.kill(signal)
+        if (!child.pid) child.kill(signal)
+        else if (process.platform !== "win32") process.kill(-child.pid, signal)
+        // Windows has no process groups: end the whole tree, or install and build children survive.
+        else killWindowsProcessTree(child.pid)
       } catch {
         /* The process group already exited. */
       }
@@ -230,6 +289,16 @@ export async function runSpacesBuild(
     })
     if (options.signal.aborted) abort()
   })
+}
+
+/** `taskkill` from the system directory, never one found through the project's PATH. */
+export function killWindowsProcessTree(pid: number, systemRoot = process.env.SystemRoot ?? "C:\\Windows"): void {
+  const killer = spawn(path.win32.join(systemRoot, "System32", "taskkill.exe"), ["/pid", String(pid), "/T", "/F"], {
+    stdio: "ignore",
+    windowsHide: true,
+  })
+  killer.on("error", () => {})
+  killer.unref()
 }
 
 export async function packSpacesBuild(root: string): Promise<Buffer> {

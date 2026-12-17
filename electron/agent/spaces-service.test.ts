@@ -5,10 +5,11 @@ import type { SpacesPrice } from "./spaces-service.ts"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { existsSync } from "node:fs"
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, expect, test, vi } from "vitest"
+import { resolveDevOoBin } from "./binaries.ts"
 import { HostCapabilityInvokeServer } from "./host-capability-invoke-server.ts"
 import { HostCapabilityServer } from "./host-capability-server.ts"
 import { HostCapabilityKernel } from "./host-capability.ts"
@@ -16,7 +17,7 @@ import { HostQuestionBroker } from "./host-question-broker.ts"
 import { SpacesClient } from "./spaces-client.ts"
 import { spacesCopy } from "./spaces-copy.ts"
 import { createSpacesHostCapability } from "./spaces-host-capability.ts"
-import { inspectSpacesProject, spacesBuildEnvironment } from "./spaces-project.ts"
+import { createSpacesShims, inspectSpacesProject, spacesBuildEnvironment } from "./spaces-project.ts"
 import { SpacesService } from "./spaces-service.ts"
 import { SpacesOperationStore } from "./spaces-store.ts"
 
@@ -228,6 +229,38 @@ test("project environments do not inherit account or host credentials", () => {
   expect(JSON.stringify(env)).not.toContain("private-account-token")
 })
 
+test("Windows project environments keep the system directory and point every profile path into the scratch home", () => {
+  vi.stubEnv("APPDATA", "C:\\Users\\someone\\AppData\\Roaming")
+  vi.stubEnv("OO_API_KEY", "private-account-token")
+  const home = "C:\\scratch\\home"
+  const env = spacesBuildEnvironment(home, "C:\\scratch\\bin", "win32", "C:\\Windows")
+  expect(env.PATH).toBe("C:\\scratch\\bin;C:\\Windows\\System32;C:\\Windows")
+  expect(env.ComSpec).toBe("C:\\Windows\\System32\\cmd.exe")
+  expect(env.BUN_BE_BUN).toBe("1")
+  for (const name of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP"])
+    expect(env[name]?.startsWith(home)).toBe(true)
+  expect(JSON.stringify(env)).not.toContain("someone")
+  expect(env.OO_API_KEY).toBeUndefined()
+})
+
+test("Windows shims are .exe copies of the runtime, other platforms get symbolic links", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "wanta-spaces-shim-"))
+  roots.push(root)
+  const binary = path.join(root, "oo.exe")
+  await writeFile(binary, "runtime")
+  await mkdir(path.join(root, "win"))
+  await createSpacesShims(binary, path.join(root, "win"), "win32")
+  for (const name of ["bun.exe", "node.exe"]) {
+    const shim = path.join(root, "win", name)
+    expect((await lstat(shim)).isSymbolicLink()).toBe(false)
+    expect(await readFile(shim, "utf8")).toBe("runtime")
+  }
+  await mkdir(path.join(root, "posix"))
+  await createSpacesShims(binary, path.join(root, "posix"), "darwin")
+  expect((await readdir(path.join(root, "posix"))).sort()).toEqual(["bun", "node"])
+  expect((await lstat(path.join(root, "posix", "bun"))).isSymbolicLink()).toBe(true)
+})
+
 test("an active remote deployment blocks backend changes before requesting confirmation", async () => {
   const f = await fixture()
   f.fetcher.mockResolvedValueOnce(Response.json({ ...space, building: true }))
@@ -316,7 +349,7 @@ test("a project with a backend/ entry is found, a leftover convex/ directory wit
   )
 })
 
-const runtime = path.resolve(".spaces-bin/spaces")
+const runtime = resolveDevOoBin(path.resolve("."))
 const storageUrl = "https://storage.example.test/spaces/upload.zip?X-Amz-Signature=presigned-secret"
 
 /** A control plane and object storage that accept one backend deploy and one site upload. */
@@ -415,7 +448,7 @@ const deploy = (f: Awaited<ReturnType<typeof fixture>>) =>
   })
 
 test.skipIf(!existsSync(runtime))(
-  "real bundled runtime deploys the backend, waits for it to go live, then uploads the site straight to storage",
+  "real managed oo runtime deploys the backend, waits for it to go live, then uploads the site straight to storage",
   async () => {
     const f = await fixture(runtime)
     await createAndPrepare(f)

@@ -41,7 +41,8 @@ interface SessionScope {
   controller: AbortController
 }
 export interface SpacesServiceOptions {
-  binary: string | null
+  /** The managed oo executable; with BUN_BE_BUN set it is the Bun runtime that installs, bundles and builds. */
+  binary: string
   store: SpacesOperationStore
   questions: HostQuestionBroker
   locale: () => AppLocale
@@ -505,14 +506,11 @@ export class SpacesService {
     return prototype && answers[0]?.[0] === copy.prototype ? "prototype" : "cancelled"
   }
   private async requireBinary(): Promise<string> {
-    if (!this.options.binary) throw new Error("Spaces deployment is unavailable on this platform.")
     try {
-      await access(this.options.binary, constants.X_OK)
+      await access(this.options.binary, process.platform === "win32" ? constants.F_OK : constants.X_OK)
       return await realpath(this.options.binary)
     } catch {
-      throw new Error(
-        "The managed Spaces runtime is missing. Repair the Wanta installation before creating a paid Space.",
-      )
+      throw new Error("The managed oo runtime is missing. Repair the Wanta installation before creating a paid Space.")
     }
   }
   private async exclusive<T>(key: string, work: () => Promise<T>): Promise<T> {

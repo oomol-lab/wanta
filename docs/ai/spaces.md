@@ -71,12 +71,13 @@ enforce its own data access rules.
 
 ## Runtime and credentials
 
-The fixed Spaces CLI 0.4.0 release provides its embedded Bun runtime. The
-download uses immutable release URLs and pinned archive SHA256 checksums;
-development and packaged builds use the same binary. Upstream provides macOS
-and Linux builds, but no Windows build. Windows keeps the capability unavailable
-without preventing the rest of Wanta from starting or packaging. The binary is
-used only as its embedded JavaScript runtime (`BUN_BE_BUN=1`).
+The install, the backend bundle and the build run on the Bun runtime built into
+Wanta's managed `oo` executable (`BUN_BE_BUN=1` makes it behave as `bun`), the
+same binary Wanta already ships and verifies on every platform, Windows
+included. No separate Spaces runtime is downloaded. A temporary directory first
+on PATH holds `bun` and `node` entries for it: symbolic links on macOS and
+Linux, `.exe` copies on Windows. Cancelling a step ends its whole process group
+(`taskkill /T` on Windows). The Bun version follows the pinned oo release.
 
 Wanta owns control-plane requests, uploads and billing consent instead of
 running a stock CLI. No new OOMOL login is needed: control-plane requests use
@@ -135,12 +136,9 @@ release.
 
 Run the Spaces service/client tests, question broker and host invoke tests,
 workspace/tool assembly tests, and shared context tests. The service suite
-exercises native consent over both transports. When `.spaces-bin/spaces` is
-installed, it also runs the real embedded runtime against a fixture backend,
+exercises native consent over both transports. When the development `oo`
+binary (`.oo-bin/`) is installed, it also runs the real embedded runtime against a fixture backend,
 a mocked control plane and mocked object storage, checking install, bundle,
 build and upload ordering, schema confirmation, commit recovery and credential
 separation without issuing a real charge. This does not prove live backend or
 billing behavior; live creation remains gated on authoritative pricing.
-
-Use `node --experimental-strip-types scripts/download-spaces.ts` to prepare a
-missing development binary. `postinstall` and `prepare:binaries` do this as well.

@@ -7,9 +7,10 @@ export const SPACES_CAPABILITY_ID = "spaces"
 const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,99}$/)
 export const spacesReadSchema = z
   .object({
-    operation: z.enum(["list", "get", "deploys", "job", "usage"]),
+    operation: z.enum(["list", "get", "deploys", "job", "backend_deploy", "usage"]),
     space: identifier.optional(),
     jobId: identifier.optional(),
+    deployId: identifier.optional(),
     cursor: z.string().max(2000).optional(),
   })
   .strict()
@@ -39,7 +40,7 @@ export function createSpacesHostCapability(service: SpacesService): HostCapabili
       {
         name: "spaces_read",
         description:
-          "Read Spaces in the current Wanta team. Only for explicit Spaces management or a confirmed full-stack website workflow. Poll deployment job status; queued is not success.",
+          "Read Spaces in the current Wanta team. Only for explicit Spaces management or a confirmed full-stack website workflow. Poll deployment job status with operation=job (queued is not success) and a backend deploy with operation=backend_deploy and deployId.",
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: spacesReadSchema,
         execute: async (context, input, signal) => ({
@@ -49,7 +50,7 @@ export function createSpacesHostCapability(service: SpacesService): HostCapabili
       {
         name: "spaces_create",
         description:
-          "Propose one paid Convex-backed website. Requires a prepared full-stack project and a concrete reason why static hosting is insufficient. Wanta displays authoritative billing and waits for user confirmation before creating. Never use for static websites or existing backends. No model-supplied approval or price is accepted.",
+          "Propose one paid website with a platform-hosted backend. Requires a prepared full-stack project with backend/index.ts and a concrete reason why static hosting is insufficient. Wanta displays authoritative billing and waits for user confirmation before creating. Never use for static websites or existing backends. No model-supplied approval or price is accepted.",
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         inputSchema: spacesCreateSchema,
         execute: async (context, input, signal) => ({
@@ -59,7 +60,7 @@ export function createSpacesHostCapability(service: SpacesService): HostCapabili
       {
         name: "spaces_deploy",
         description:
-          "Deploy the prepared Convex backend and dist frontend to an existing Space. Wanta confirms the exact target, or uses its scoped first-deploy confirmation. Returns a job to poll. Backend changes may remain live after a frontend failure. Never resume a suspended Space automatically.",
+          "Deploy the prepared backend/ and dist frontend to an existing Space. Wanta confirms the exact target, or uses its scoped first-deploy confirmation, and asks the user itself before a breaking schema change. The new backend goes live before the site is uploaded; returns the site job to poll. Never resume a suspended Space automatically.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
         inputSchema: spacesDeploySchema,
         execute: async (context, input, signal) => ({

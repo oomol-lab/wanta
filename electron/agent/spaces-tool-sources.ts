@@ -27,13 +27,14 @@ export const SPACES_AGENT_TOOL_FILES: Readonly<Record<string, string>> = {
     "spaces_read",
     "Read or poll Spaces in the active team. Only for explicit Spaces management or a full-stack workflow; never probe Spaces for static website requests.",
     `
-    operation: tool.schema.enum(["list", "get", "deploys", "job", "usage"]),
-    space: tool.schema.string().optional(), jobId: tool.schema.string().optional(), cursor: tool.schema.string().optional()
+    operation: tool.schema.enum(["list", "get", "deploys", "job", "backend_deploy", "usage"]),
+    space: tool.schema.string().optional(), jobId: tool.schema.string().optional(), deployId: tool.schema.string().optional(),
+    cursor: tool.schema.string().optional()
   `,
   ),
   "spaces_create.ts": source(
     "spaces_create",
-    "Create a paid Space only for a website needing a real Convex backend and persistent database. Prepare source first and explain why static hosting or an existing backend is insufficient. Wanta displays billing and waits for the user's confirmation; no shell fallback or model-provided approval. The first deployment is included in that confirmation.",
+    "Create a paid Space only for a website needing a real backend (backend/index.ts, hosted by the platform) and persistent database. Prepare source first and explain why static hosting or an existing backend is insufficient. Wanta displays billing and waits for the user's confirmation; no shell fallback or model-provided approval. The first deployment is included in that confirmation.",
     `
     project: tool.schema.string(), slug: tool.schema.string(), name: tool.schema.string(),
     requirement: tool.schema.enum(["shared_persistent_data", "server_functions_and_database"]), reason: tool.schema.string()
@@ -41,7 +42,7 @@ export const SPACES_AGENT_TOOL_FILES: Readonly<Record<string, string>> = {
   ),
   "spaces_deploy.ts": source(
     "spaces_deploy",
-    "Deploy a real Convex backend plus a frontend build producing dist/index.html. Wanta confirms the target. Poll the returned job with spaces_read and verify the database. Backend changes may remain live after frontend failure. No auto-resume of suspended Spaces.",
+    "Deploy the backend in backend/ plus a frontend build producing dist/index.html. Wanta confirms the target and any breaking schema change. Poll the returned job with spaces_read and verify the database. The new backend stays live if the site upload fails. No auto-resume of suspended Spaces.",
     `
     space: tool.schema.string(), project: tool.schema.string(), reason: tool.schema.string()
   `,

@@ -5,16 +5,19 @@ import { z } from "zod"
 import { spaceSchema } from "./spaces-client.ts"
 
 const recordSchema = z.object({
-  key: z.string(),
+  /** Idempotency-Key of a paid create. Deploy uploads have none: their declaration is not repeatable. */
+  key: z.string().optional(),
   createdAt: z.number(),
   status: z.enum(["prepared", "submitted", "completed"]),
   fingerprint: z.string(),
   space: spaceSchema.optional(),
   jobId: z.string().optional(),
+  /** Declared site upload whose commit may not have reached the service. Never the presigned URL. */
+  uploadId: z.string().optional(),
 })
 export type SpacesOperation = z.infer<typeof recordSchema>
 
-/** Host-private recovery journal. Never contains login or deployment credentials. */
+/** Host-private recovery journal. Never contains login credentials or presigned upload URLs. */
 export class SpacesOperationStore {
   private readonly root: string
   public constructor(root: string) {

@@ -295,12 +295,7 @@ const hostCapabilityKernel = new HostCapabilityKernel({
 })
 const hostQuestionBroker = new HostQuestionBroker()
 const spacesService = new SpacesService({
-  binary:
-    process.platform === "win32"
-      ? null
-      : app.isPackaged
-        ? path.join(process.resourcesPath, "bin", "spaces")
-        : path.join(app.getAppPath(), ".spaces-bin", "spaces"),
+  binary: ooBinPath,
   store: new SpacesOperationStore(path.join(app.getPath("userData"), "spaces", "operations")),
   questions: hostQuestionBroker,
   locale: activeLocale,
@@ -396,7 +391,7 @@ const spacesCapabilityServer = new HostCapabilityServer({
 })
 function activateSpaces(context: import("./agent/host-capability.ts").HostCapabilityContext): boolean {
   const runtime = activeLinkCapabilityRuntime?.linkRuntime
-  if (process.platform === "win32" || runtime?.kind !== "oomol" || !context.teamName || !activeLinkCapabilityScope) {
+  if (runtime?.kind !== "oomol" || !context.teamName || !activeLinkCapabilityScope) {
     spacesService.disable(context.sessionId)
     return false
   }

@@ -394,7 +394,7 @@ export class SpacesService {
         if (!backend) throw error
         const message = error instanceof Error ? error.message : "Site upload failed."
         throw new Error(
-          `The new backend (${backend.id}) is live; the site was not confirmed published and still runs its previous version against the new backend. ${message}`,
+          `The new backend (${backend.id}) is live, but whether the new site was published is unknown; the previous site version may still be serving against the new backend. Check spaces_read operation=deploys before deciding how to recover. ${message}`,
         )
       }
     })

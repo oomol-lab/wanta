@@ -1,6 +1,6 @@
 import type { AppLocale } from "../app-locale.ts"
 import type { HostCapabilityContext } from "./host-capability.ts"
-import type { SpacesIdentity } from "./spaces-client.ts"
+import type { BackendDeploy, SpacesIdentity } from "./spaces-client.ts"
 import type { SpacesOperation } from "./spaces-store.ts"
 
 import { randomUUID } from "node:crypto"
@@ -8,9 +8,24 @@ import { constants } from "node:fs"
 import { access, realpath } from "node:fs/promises"
 import { z } from "zod"
 import { HostQuestionBroker } from "./host-question-broker.ts"
-import { SpacesClient, SpacesApiError, spaceSchema, spaceJobSchema, spacePath } from "./spaces-client.ts"
+import {
+  SpacesClient,
+  SpacesApiError,
+  backendDeployDeclaredSchema,
+  backendDeploySchema,
+  siteUploadDeclaredSchema,
+  spaceSchema,
+  spaceJobSchema,
+  spacePath,
+} from "./spaces-client.ts"
 import { spacesCopy } from "./spaces-copy.ts"
-import { inspectSpacesProject, prepareSpacesBuild, runSpacesBuild, packSpacesBuild } from "./spaces-project.ts"
+import {
+  bundleSpacesBackend,
+  inspectSpacesProject,
+  packSpacesBuild,
+  prepareSpacesBuild,
+  runSpacesBuild,
+} from "./spaces-project.ts"
 import { SpacesOperationStore, spacesDigest } from "./spaces-store.ts"
 
 export interface SpacesPrice {
@@ -43,6 +58,13 @@ export interface SpacesCreateInput {
 }
 
 export { SPACES_INSTRUCTIONS } from "./spaces-policy.ts"
+
+// The service unpacks and checks an archive before it answers a commit, which takes up to about a minute.
+const commitTimeoutMs = 5 * 60_000
+const backendWaitMs = 10 * 60_000
+const backendPollMs = 2_000
+// A recorded site upload that never reached object storage, or whose commit window closed, is started over.
+const restartableUploadCodes = new Set(["deploy_upload_incomplete", "deploy_upload_expired", "deploy_upload_not_found"])
 
 /** Stateful business boundary shared by OpenCode and external agents. */
 export class SpacesService {
@@ -99,7 +121,7 @@ export class SpacesService {
 
   public async read(
     context: HostCapabilityContext,
-    input: { operation: string; space?: string; jobId?: string; cursor?: string },
+    input: { operation: string; space?: string; jobId?: string; deployId?: string; cursor?: string },
     signal?: AbortSignal,
   ): Promise<unknown> {
     const scope = this.scope(context, signal)
@@ -119,6 +141,18 @@ export class SpacesService {
       return scope.client.request("GET", spacePath(input.space, `/deploys/${input.jobId}`), spaceJobSchema, {
         signal: scope.signal,
       })
+    }
+    if (input.operation === "backend_deploy") {
+      if (!input.deployId || !/^[a-zA-Z0-9-]+$/.test(input.deployId))
+        throw new Error("A backend deploy ID is required.")
+      return scope.client.request(
+        "GET",
+        spacePath(input.space, `/backend-deploys/${input.deployId}`),
+        backendDeploySchema,
+        {
+          signal: scope.signal,
+        },
+      )
     }
     if (input.operation === "deploys")
       return scope.client.request(
@@ -156,7 +190,7 @@ export class SpacesService {
   ): Promise<unknown> {
     const scope = this.scope(context, signal)
     await this.requireBinary()
-    const project = await inspectSpacesProject(context, input.project)
+    const project = await inspectSpacesProject(context, input.project, { requireBackend: true })
     const operationId = JSON.stringify([
       scope.identity.accountId,
       scope.identity.teamName,
@@ -209,11 +243,12 @@ export class SpacesService {
         price.source !== currentPrice.source
       )
         throw new Error("Spaces pricing changed. Review the updated price before confirming again.")
-      const current = await inspectSpacesProject(context, input.project)
+      const current = await inspectSpacesProject(context, input.project, { requireBackend: true })
       if (current.fingerprint !== project.fingerprint)
         throw new Error("The website changed during confirmation. Review the updated project before creating a Space.")
       const fingerprint = spacesDigest(JSON.stringify({ slug: input.slug, name: input.name, visibility: "team" }))
-      operation = { key: randomUUID(), fingerprint, createdAt: Date.now(), status: "submitted" }
+      const key = randomUUID()
+      operation = { key, fingerprint, createdAt: Date.now(), status: "submitted" }
       // Persist before dispatch: a crash must not lose the existence of a potentially charged request.
       await this.options.store.write(operationId, operation)
       scope.signal.throwIfAborted()
@@ -221,7 +256,7 @@ export class SpacesService {
       try {
         space = await scope.client.request("POST", "/v1/spaces", spaceSchema, {
           json: { slug: input.slug, name: input.name, visibility: "team" },
-          key: operation.key,
+          key,
           signal: scope.signal,
         })
       } catch (error) {
@@ -254,13 +289,11 @@ export class SpacesService {
     const scope = this.scope(context, signal)
     const binary = await this.requireBinary()
     if (!context.processDir) throw new Error("Spaces deployment requires this turn's managed process directory.")
-    const project = await inspectSpacesProject(context, input.project)
+    const project = await inspectSpacesProject(context, input.project, { requireBackend: false })
     const space = await scope.client.get(input.space, scope.signal)
     if (space.building)
-      throw new Error(
-        "Another deployment is already running for this Space. Wait for its job before changing the backend.",
-      )
-    if (space.status !== "live" || !space.convexDeploymentUrl)
+      throw new Error("Another deployment is already running for this Space. Wait for its job before deploying again.")
+    if (space.status !== "live")
       throw new Error("The Space is not live. Do not automatically resume it: resuming incurs a new charge.")
     const lock = JSON.stringify([scope.identity.accountId, scope.identity.teamName, "deploy", space.id])
     return this.exclusive(lock, async () => {
@@ -273,10 +306,6 @@ export class SpacesService {
         if (job.status !== "failed" && job.status !== "cancelled")
           return { space, job, reused: true, source: project.root }
       }
-      if (prior?.status === "submitted")
-        throw new Error(
-          "A previous upload has an unknown outcome. Inspect the Space's deployment history before attempting another upload.",
-        )
       const copy = spacesCopy[this.options.locale()]
       const grant = JSON.stringify([context.turnId, space.id, project.root, project.fingerprint])
       if (this.firstDeploy.get(context.sessionId) !== grant) {
@@ -297,74 +326,158 @@ export class SpacesService {
       }
       this.firstDeploy.delete(context.sessionId)
       scope.signal.throwIfAborted()
-      if ((await inspectSpacesProject(context, input.project)).fingerprint !== project.fingerprint)
+      const confirmed = await inspectSpacesProject(context, input.project, { requireBackend: false })
+      if (confirmed.fingerprint !== project.fingerprint)
         throw new Error("The website changed during confirmation. Confirm the updated project before deploying.")
+      if (prior?.status === "submitted") {
+        // A commit is idempotent by state: committing the same upload again returns its job, which
+        // saves the rebuild and the upload but never the confirmation.
+        if (!prior.uploadId)
+          throw new Error(
+            "A previous upload has an unknown outcome. Inspect the Space's deployment history before attempting another upload.",
+          )
+        try {
+          const job = await this.commitSite(scope.client, space.id, prior.uploadId, scope.signal)
+          await this.options.store.write(operationId, { ...prior, status: "completed", jobId: job.id })
+          return { space, job, recovered: true, source: project.root }
+        } catch (error) {
+          if (!(error instanceof SpacesApiError) || !restartableUploadCodes.has(error.code)) throw error
+          await this.options.store.write(operationId, { ...prior, status: "prepared", uploadId: undefined })
+        }
+      }
+      // Everything that can fail on this machine runs before anything is uploaded.
       const build = await prepareSpacesBuild(project, context.processDir!, binary)
       // Project code never receives the account token or the host capability bearer.
       await runSpacesBuild(binary, ["install"], build, { signal: scope.signal })
+      const backendZip = project.backend
+        ? await bundleSpacesBackend(binary, build, project.backend, scope.signal)
+        : null
+      await runSpacesBuild(binary, ["run", "build"], build, { signal: scope.signal })
+      const siteZip = await packSpacesBuild(build.cwd)
       scope.signal.throwIfAborted()
-      const credentials = await scope.client.request(
-        "POST",
-        spacePath(space.id, "/deploy-credentials"),
-        z.object({
-          deploymentUrl: z.url(),
-          deploymentName: z.string(),
-          deployKey: z.string().min(1),
-          expiresAt: z.number(),
-        }),
-        { json: {}, key: randomUUID(), signal: scope.signal },
-      )
-      if (credentials.deploymentUrl !== space.convexDeploymentUrl)
-        throw new Error("Spaces deployment credential target does not match the selected Space.")
-      let backendDeployed = false
+      let backend: BackendDeploy | null = null
+      if (backendZip) {
+        const outcome = await this.deployBackend(context, scope.client, space.id, backendZip, scope.signal)
+        if (!outcome.deploy) return { status: outcome.declined, deployed: false, backendDeployed: false }
+        backend = outcome.deploy
+      }
       try {
-        await runSpacesBuild(binary, ["run", "node_modules/convex/bin/main.js", "deploy", "--yes"], build, {
-          signal: scope.signal,
-          secrets: [credentials.deployKey],
-          extraEnv: { CONVEX_DEPLOY_KEY: credentials.deployKey },
-        })
-        backendDeployed = true
-        await runSpacesBuild(binary, ["run", "build"], build, {
-          signal: scope.signal,
-          extraEnv: {
-            VITE_CONVEX_URL: space.convexDeploymentUrl!,
-            NEXT_PUBLIC_CONVEX_URL: space.convexDeploymentUrl!,
-            PUBLIC_CONVEX_URL: space.convexDeploymentUrl!,
-            CONVEX_URL: space.convexDeploymentUrl!,
-          },
-        })
-        const zip = await packSpacesBuild(build.cwd)
         scope.signal.throwIfAborted()
+        const declared = await scope.client.request(
+          "POST",
+          spacePath(space.id, "/deploy-uploads"),
+          siteUploadDeclaredSchema,
+          { json: { sizeBytes: siteZip.length }, idempotency: "none", signal: scope.signal },
+        )
+        await scope.client.store(declared.upload, siteZip, scope.signal)
         const operation: SpacesOperation = {
-          key: randomUUID(),
           createdAt: Date.now(),
           status: "submitted",
           fingerprint: project.fingerprint,
           space,
+          uploadId: declared.uploadId,
         }
+        // Persist before the commit: a lost commit response is recovered by committing the same upload.
         await this.options.store.write(operationId, operation)
-        const { job } = await scope.client.request(
-          "POST",
-          spacePath(space.id, "/deploys"),
-          z.object({ job: spaceJobSchema }),
-          { bytes: zip, key: operation.key, signal: scope.signal },
-        )
+        const job = await this.commitSite(scope.client, space.id, declared.uploadId, scope.signal)
         await this.options.store.write(operationId, { ...operation, status: "completed", jobId: job.id })
         return {
           space,
           job,
-          backendDeployed,
+          backendDeployed: backend !== null,
+          backendDeployId: backend?.id ?? null,
           source: project.root,
-          next: "Poll spaces_read operation=job until succeeded, then verify the website and database in the browser. A queued deployment is not yet published.",
+          next: "Poll spaces_read operation=job until succeeded, then verify the website and its backend in the browser. A queued deployment is not yet published.",
         }
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message.replaceAll(credentials.deployKey, "[redacted]") : "Deployment failed."
+        if (!backend) throw error
+        const message = error instanceof Error ? error.message : "Site upload failed."
         throw new Error(
-          `${backendDeployed ? "The backend has been updated; the frontend was not confirmed published." : "Backend deployment was attempted and may have changed live data."} ${message}`,
+          `The new backend (${backend.id}) is live; the site was not confirmed published and still runs its previous version against the new backend. ${message}`,
         )
       }
     })
+  }
+
+  /**
+   * Declare, upload and commit the backend bundle, then wait until it is live. A breaking schema
+   * change is confirmed through Wanta's own question, never through tool input.
+   */
+  private async deployBackend(
+    context: HostCapabilityContext,
+    client: SpacesClient,
+    spaceId: string,
+    zip: Buffer,
+    signal: AbortSignal,
+  ): Promise<{ deploy: BackendDeploy; declined?: never } | { deploy?: never; declined: "cancelled" | "prototype" }> {
+    const declared = await client.request("POST", spacePath(spaceId, "/backend-deploys"), backendDeployDeclaredSchema, {
+      json: { sizeBytes: zip.length },
+      idempotency: "none",
+      signal,
+    })
+    await client.store(declared.upload, zip, signal)
+    const commitPath = spacePath(spaceId, `/backend-deploys/${encodeURIComponent(declared.deploy.id)}/commit`)
+    const commit = (confirm: string[]) =>
+      withCommitRetry(() =>
+        client.request("POST", commitPath, z.object({ deploy: backendDeploySchema }), {
+          json: confirm.length ? { confirm } : {},
+          idempotency: "none",
+          signal,
+          timeoutMs: commitTimeoutMs,
+        }),
+      )
+    let committed: BackendDeploy
+    try {
+      committed = (await commit([])).deploy
+    } catch (error) {
+      if (!(error instanceof SpacesApiError) || error.code !== "schema_confirmation_required") throw error
+      if (error.confirmations.length === 0)
+        throw new Error("The backend schema change needs a confirmation this version of Wanta cannot recognize.")
+      const copy = spacesCopy[this.options.locale()]
+      const decision = await this.confirm(
+        context,
+        [copy.schema, ...error.confirmations.map((item) => `- ${copy.schemaChanges[item]}`)].join("\n\n"),
+        signal,
+        false,
+      )
+      if (decision !== "confirmed") return { declined: decision }
+      committed = (await commit(error.confirmations)).deploy
+    }
+    const deadline = Date.now() + backendWaitMs
+    while (["uploading", "queued", "running"].includes(committed.status)) {
+      if (Date.now() >= deadline)
+        throw new Error(
+          `Backend deploy ${committed.id} is still ${committed.status}; the site was not uploaded. Check it with spaces_read operation=backend_deploy before deploying again.`,
+        )
+      await sleep(backendPollMs, signal)
+      committed = await client.request(
+        "GET",
+        spacePath(spaceId, `/backend-deploys/${encodeURIComponent(committed.id)}`),
+        backendDeploySchema,
+        { signal },
+      )
+    }
+    if (committed.status === "superseded")
+      throw new Error(
+        `Backend deploy ${committed.id} was replaced by a later deploy of this Space; the site was not uploaded.`,
+      )
+    if (committed.status !== "active")
+      throw new Error(
+        `Backend deploy ${committed.id} ended as ${committed.status} without taking effect; the previous backend stays live and the site was not uploaded.${committed.error ? ` ${committed.error}` : ""}`,
+      )
+    return { deploy: committed }
+  }
+
+  private async commitSite(client: SpacesClient, spaceId: string, uploadId: string, signal: AbortSignal) {
+    const { job } = await withCommitRetry(() =>
+      client.request(
+        "POST",
+        spacePath(spaceId, `/deploy-uploads/${encodeURIComponent(uploadId)}/commit`),
+        z.object({ job: spaceJobSchema }),
+        { idempotency: "none", signal, timeoutMs: commitTimeoutMs },
+      ),
+    )
+    return job
   }
 
   private async confirm(
@@ -426,4 +539,29 @@ export function assertSpacesPrice(price: SpacesPrice | null): asserts price is S
       "Spaces pricing is unavailable or expired. No paid resource was created. Continue with a local prototype until authoritative pricing is available.",
     )
   }
+}
+
+/** Commits are idempotent by state, so one lost response is answered by committing again. */
+async function withCommitRetry<T>(commit: () => Promise<T>): Promise<T> {
+  try {
+    return await commit()
+  } catch (error) {
+    if (error instanceof SpacesApiError) throw error
+    return commit()
+  }
+}
+
+async function sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort)
+      resolve()
+    }, milliseconds)
+    function abort() {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    signal.addEventListener("abort", abort, { once: true })
+  })
 }

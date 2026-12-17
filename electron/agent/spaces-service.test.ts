@@ -243,7 +243,7 @@ test("Windows project environments keep the system directory and point every pro
   expect(env.OO_API_KEY).toBeUndefined()
 })
 
-test("Windows shims are .exe copies of the runtime, other platforms get symbolic links", async () => {
+test("Windows shims are .exe copies of the runtime", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "wanta-spaces-shim-"))
   roots.push(root)
   const binary = path.join(root, "oo.exe")
@@ -255,10 +255,19 @@ test("Windows shims are .exe copies of the runtime, other platforms get symbolic
     expect((await lstat(shim)).isSymbolicLink()).toBe(false)
     expect(await readFile(shim, "utf8")).toBe("runtime")
   }
-  await mkdir(path.join(root, "posix"))
-  await createSpacesShims(binary, path.join(root, "posix"), "darwin")
-  expect((await readdir(path.join(root, "posix"))).sort()).toEqual(["bun", "node"])
-  expect((await lstat(path.join(root, "posix", "bun"))).isSymbolicLink()).toBe(true)
+})
+
+// Creating symbolic links needs extra privileges on Windows hosts, so the POSIX branch only runs elsewhere.
+test.skipIf(process.platform === "win32")("POSIX shims are symbolic links to the runtime", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "wanta-spaces-shim-"))
+  roots.push(root)
+  const binary = path.join(root, "oo")
+  await writeFile(binary, "runtime")
+  const shim = path.join(root, "bin")
+  await mkdir(shim)
+  await createSpacesShims(binary, shim, "darwin")
+  expect((await readdir(shim)).sort()).toEqual(["bun", "node"])
+  for (const name of ["bun", "node"]) expect((await lstat(path.join(shim, name))).isSymbolicLink()).toBe(true)
 })
 
 test("an active remote deployment blocks backend changes before requesting confirmation", async () => {
